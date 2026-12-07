@@ -44,6 +44,11 @@ def cmd_run(a) -> None:
     from .retriever import HTTPRetriever
 
     cfg = CONFIGS[a.config]
+    total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
+    # 把 PyTorch 能用的显存限制在门槛（15 GB）以内：超出就是 OOM（按规则 M 记为不满足），
+    # 不让它溢出到 Windows 共享内存（WSL 下会极慢并报 "CUDA driver error: device not ready"）。
+    cap = min(MAX_MEM_GB, total_gb - 0.5)
+    torch.cuda.set_per_process_memory_fraction(cap / total_gb)
     pol = HFPolicy(cfg["model"], cfg["revision"], cfg["load_4bit"], lora=LORA, gen_batch=a.gen_batch)
     ret = HTTPRetriever(a.retriever, cache=a.cache)
     items = list(read_jsonl(a.data))[: a.questions]
@@ -56,8 +61,6 @@ def cmd_run(a) -> None:
 
     model = pol.model
     model.train()
-    if hasattr(model, "gradient_checkpointing_enable"):
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-5)
     t1 = time.time()
     lens = []
@@ -94,8 +97,33 @@ def cmd_run(a) -> None:
         "max_seq_len": max(lens),
         "status": {s: sum(t.status == s for t in trajs) for s in {t.status for t in trajs}},
     }
+    res["mem_cap_gb"] = round(cap, 2)
+    res["gen_oom_splits"] = getattr(pol, "oom_splits", 0)
+    res["final_gen_batch"] = pol.gen_batch
     write_json(a.out, res)
     print(json.dumps(res, ensure_ascii=False))
+
+
+def cmd_run_safe(a) -> None:
+    """训练部分 OOM（超过 15 GB 上限）时也写出结果：记为不满足规则 M，而不是让 B 阶段整体失败。"""
+    import torch
+
+    try:
+        cmd_run(a)
+    except torch.cuda.OutOfMemoryError as e:
+        res = {
+            "config": a.config,
+            **CONFIGS[a.config],
+            "oom": True,
+            "error": str(e)[:300],
+            "rollout_s": None,
+            "train_s": None,
+            "step_min": 1e9,
+            "peak_mem_gb": 999.0,
+            "em_mean": None,
+        }
+        write_json(a.out, res)
+        print(json.dumps(res, ensure_ascii=False))
 
 
 def cmd_choose(a) -> None:
@@ -130,11 +158,11 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--questions", type=int, default=8)
     s.add_argument("--group", type=int, default=5)
     s.add_argument("--micro", type=int, default=1)
-    s.add_argument("--gen-batch", type=int, default=20)
+    s.add_argument("--gen-batch", type=int, default=10)
     s.add_argument("--retriever", default="http://127.0.0.1:8765")
     s.add_argument("--cache", default="runs/retrieval_cache.sqlite")
     s.add_argument("--out", required=True)
-    s.set_defaults(fn=cmd_run)
+    s.set_defaults(fn=cmd_run_safe)
     s = sub.add_parser("choose")
     s.add_argument("--results", nargs="+", required=True)
     s.add_argument("--out", required=True)
