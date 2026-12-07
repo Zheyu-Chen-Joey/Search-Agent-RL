@@ -1,0 +1,10 @@
+# 训练 / 评测环境（与 AdaAgent 的 ~/venvs/adaagent 相同）
+torch
+transformers>=4.56
+peft>=0.17
+bitsandbytes
+accelerate
+huggingface_hub
+numpy
+pytest
+# 检索服务另用一个环境：pip install pyserini（需要 Java 21）
