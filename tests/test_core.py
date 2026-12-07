@@ -210,3 +210,18 @@ def test_labels_sample_and_report(tmp_path):
     write_jsonl(d / "j.jsonl", ({"id": i, "judge": "fake", **x} for i, x in zip(items, v, strict=False)))
     labels.main(["report", "--dir", str(d), "--judged", f"8b={d / 'j.jsonl'}", "--out", str(tmp_path / "r.json")])
     assert json.loads((tmp_path / "r.json").read_text())["judges"]["8b"]["agreement"] == 1.0
+
+
+def test_lazy_imports_resolve():
+    """函数内部的延迟导入（from common.x / from .x import y）在测试时不会执行，这里逐个检查模块和名字都存在。"""
+    import importlib
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    pat = re.compile(r"^\s*from (common\.\w+|\.\w+) import ([\w, ]+)", re.M)
+    for f in (root / "sar").glob("*.py"):
+        for mod, names in pat.findall(f.read_text(encoding="utf-8")):
+            m = importlib.import_module(mod if mod.startswith("common") else "sar" + mod)
+            for n in (x.strip() for x in names.split(",")):
+                assert hasattr(m, n), f"{f.name}: {mod} 里没有 {n}"
