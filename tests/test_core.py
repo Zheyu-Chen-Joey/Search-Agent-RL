@@ -225,3 +225,89 @@ def test_lazy_imports_resolve():
             m = importlib.import_module(mod if mod.startswith("common") else "sar" + mod)
             for n in (x.strip() for x in names.split(",")):
                 assert hasattr(m, n), f"{f.name}: {mod} 里没有 {n}"
+
+
+def test_r1_plan_and_select(tmp_path):
+    from sar import train_grpo as tg
+
+    pool = [
+        {"id": f"{s}:{i}", "question": f"q{i}", "golden_answers": ["a"], "source": s}
+        for s in tg.SOURCES
+        for i in range(400)
+    ]
+    val, train = tg.make_plan(pool, max_steps=50)
+    assert len(val) == 200 and len(train) == 50 * 8 and not ({r["id"] for r in val} & {r["id"] for r in train})
+    assert len({r["id"] for r in train}) == len(train)
+    st = tg.step_items(train, 3)
+    assert [r["source"] for r in st] == ["nq_train"] * 4 + ["hotpotqa_train"] * 4 and st == train[24:32]
+    assert tg.make_plan(pool, max_steps=50) == (val, train)  # 固定种子，可复现
+    with pytest.raises(SystemExit):
+        tg.make_plan(pool, max_steps=100)
+    rows = [{"step": 0, "em": 0.5}, {"step": 50, "em": 0.4}, {"step": 100, "em": 0.45}, {"step": 150, "em": 0.45}]
+    assert tg.select_step(rows)["step"] == 100  # 不含第 0 步；并列取更早
+    write_jsonl(tmp_path / "pool.jsonl", pool)
+    tg.main(["plan", "--pool", str(tmp_path / "pool.jsonl"), "--max-steps", "50", "--out", str(tmp_path / "plan")])
+    with pytest.raises(SystemExit):
+        tg.main(["plan", "--pool", str(tmp_path / "pool.jsonl"), "--max-steps", "50", "--out", str(tmp_path / "plan")])
+
+
+def test_compare(tmp_path):
+    from sar import compare
+
+    assert compare.sign_test(0, 0) == 1.0 and abs(compare.sign_test(9, 1) - 11 / 1024) < 1e-12
+
+    def rec(qid, em, ns=1):
+        return {
+            "qid": qid,
+            "question": "q",
+            "golds": ["a"],
+            "answer": "a" if em else "b",
+            "em": em,
+            "f1": float(em),
+            "status": "answered",
+            "n_search": ns,
+            "n_model_tokens": 10,
+        }
+
+    ids = [f"nq_train:{i}" for i in range(30)] + [f"hotpotqa_train:{i}" for i in range(30)]
+    base = [rec(q, 0) for q in ids]
+    new = [rec(q, int(i % 3 != 0), 2) for i, q in enumerate(ids)]
+    write_jsonl(tmp_path / "b.jsonl", reversed(base))  # 顺序不同也要对齐
+    write_jsonl(tmp_path / "n.jsonl", new)
+    compare.main(["items", "--traj", str(tmp_path / "n.jsonl"), "--out", str(tmp_path / "items.jsonl")])
+    it = list(read_jsonl(tmp_path / "items.jsonl"))
+    assert it[1] == {"id": ids[1], "question": "q", "answer": ["a"], "prediction": "a"}
+    for name, rs in (("bj", base), ("nj", new)):
+        write_jsonl(tmp_path / f"{name}.jsonl", ({"id": r["qid"], "semantic": r["em"]} for r in rs))
+    compare.main(
+        [
+            "compare",
+            "--base",
+            str(tmp_path / "b.jsonl"),
+            "--new",
+            str(tmp_path / "n.jsonl"),
+            "--base-judged",
+            str(tmp_path / "bj.jsonl"),
+            "--new-judged",
+            str(tmp_path / "nj.jsonl"),
+            "--out",
+            str(tmp_path / "c.json"),
+        ]
+    )
+    c = json.loads((tmp_path / "c.json").read_text(encoding="utf-8"))
+    assert c["em"]["wins"] == 40 and c["em"]["losses"] == 0 and c["rule_S"]["pass"]
+    assert c["semantic"]["diff"] == c["em"]["diff"] and set(c["em_by_source"]) == {"nq_train", "hotpotqa_train"}
+    assert c["describe"]["new"]["mean_search"] == 2
+    write_jsonl(tmp_path / "n2.jsonl", new[:-1])
+    with pytest.raises(SystemExit):
+        compare.main(
+            [
+                "compare",
+                "--base",
+                str(tmp_path / "b.jsonl"),
+                "--new",
+                str(tmp_path / "n2.jsonl"),
+                "--out",
+                str(tmp_path / "c2.json"),
+            ]
+        )

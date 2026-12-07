@@ -4,12 +4,12 @@
 协议沿用 [Search-R1](https://arxiv.org/abs/2503.09516)，在 7 个公开问答集（NQ、TriviaQA、PopQA、HotpotQA、2Wiki、MuSiQue、Bamboogle）上报告 EM；
 另一个问题：奖励用 EM 还是用经人工验证的语义评判，哪个学到的真本事更多。
 
-> 状态：**R0 进行中**（环境、模型选择、基线）。每一轮的判定规则在运行前写进 `docs/`，运行后不改。
+> 状态：**R0 完成，R1 进行中**。每一轮的判定规则在运行前写进 `docs/`，运行后不改。
 
 | 轮次 | 内容 | 状态 |
 | --- | --- | --- |
-| R0 | 检索服务、数据划分、4B / 8B 实测选型、不训练的基线、语义评判在 NQ 上补验 | 进行中 |
-| R1 | GRPO，奖励 = EM | — |
+| R0 | 检索服务、数据划分、4B / 8B 实测选型、不训练的基线、语义评判在 NQ 上补验 | ✅ 选 8B NF4；基线 dev EM 0.322；两个评判都通过（[结果](docs/R0_结果.md)） |
+| R1 | GRPO，奖励 = EM | 进行中（[运行说明](docs/R1_运行说明.md)） |
 | R2 | GRPO，奖励 = 语义评判（其余与 R1 相同） | — |
 | R3 | 7 个公开测试集，只评测一次 | — |
 
@@ -36,9 +36,11 @@ sar/
   data.py              FlashRAG 数据下载与一次性划分
   evaluate.py          跑轨迹、汇总、BM25 描述
   bench.py             训练步实测与选型规则
+  train_grpo.py        多轮 GRPO 训练：固定训练顺序、续跑、验证集选 checkpoint
+  compare.py           两份轨迹的配对比较（bootstrap + 符号检验）
   judge.py、labels.py  语义评判与人工盲标（来自 Multihop-Agent-RL，W24 验证过）
 common/                从 Multihop-Agent-RL 复制：GRPO 核心、配对 bootstrap、读写
-scripts/run_r0.sh      R0 流水线
+scripts/run_r*.sh     每一轮的流水线
 docs/                  每一轮的运行说明（事先登记）与结果
 ```
 
