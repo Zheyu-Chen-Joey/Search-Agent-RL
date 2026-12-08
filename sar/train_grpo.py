@@ -128,6 +128,13 @@ def cmd_select(a) -> None:
 
 
 # --------------------------------------------------------------------------- 训练
+def free_cuda(torch) -> None:
+    import gc
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
 class Trainer:
     def __init__(self, a):
         import torch
@@ -188,6 +195,7 @@ class Trainer:
         if step:
             self.model.save_pretrained(adapter)
         self.model.eval()
+        free_cuda(self.torch)
         t0, recs = time.time(), []
         for i in range(0, len(val), 50):
             trajs = rollout.run(self.pol, self.ret, val[i : i + 50], user_message, n=1, sample=False, **self.rcfg)
@@ -215,6 +223,7 @@ class Trainer:
 
         torch, a, model = self.torch, self.a, self.model
         torch.manual_seed(a.seed + step)
+        free_cuda(torch)
         torch.cuda.reset_peak_memory_stats()
         model.eval()
         t0 = time.time()
@@ -226,21 +235,34 @@ class Trainer:
         adv, keep = group_advantages(rewards, a.group)
         idx = [i for i, k in enumerate(keep) if k]
         model.train()
-        t1, losses, kls, lens = time.time(), [], [], []
-        for s in range(0, len(idx), a.micro):
-            mb_i = idx[s : s + a.micro]
+        free_cuda(torch)
+        t1, losses, kls, lens, oom_skipped = time.time(), [], [], [], 0
+
+        def micro(mb_i):
             mb = [trajs[i] for i in mb_i]
             ids, att, pos, cmask, K = pack(mb, self.pol.pad)
             ids, att, pos, cmask = ids.cuda(), att.cuda(), pos.cuda(), cmask.cuda()
-            lens.append(int(ids.shape[1]))
             with torch.no_grad(), model.disable_adapter():
                 ref = chunked_logprobs(model, ids, att, pos, K)
             logp = chunked_logprobs(model, ids, att, pos, K)
             A = torch.tensor([adv[i] for i in mb_i], device=logp.device, dtype=torch.float32)
             loss, kl = grpo_loss(logp, ref, A, cmask, beta=a.beta)
             (loss * len(mb) / len(idx)).backward()
-            losses.append(float(loss))
-            kls.append(float(kl))
+            return float(loss), float(kl), int(ids.shape[1])
+
+        for s in range(0, len(idx), a.micro):
+            res = None
+            try:
+                res = micro(idx[s : s + a.micro])
+            except torch.cuda.OutOfMemoryError:
+                pass
+            if res is None:  # 放不下的那条跳过并记录（种子固定，重跑会在同一处再次 OOM）；在 except 块外释放显存
+                oom_skipped += 1
+                free_cuda(torch)
+                continue
+            losses.append(res[0])
+            kls.append(res[1])
+            lens.append(res[2])
         gnorm = None
         if idx:
             gnorm = float(torch.nn.utils.clip_grad_norm_(self.params, a.clip))
@@ -269,6 +291,8 @@ class Trainer:
             "rollout_s": round(t_roll, 1),
             "train_s": round(time.time() - t1, 1),
             "peak_mem_gb": round(torch.cuda.max_memory_reserved() / 2**30, 2),
+            "oom_skipped": oom_skipped,
+            "gen_batch": self.pol.gen_batch,
         }
 
     def fit(self, train: list[dict], val: list[dict]) -> None:

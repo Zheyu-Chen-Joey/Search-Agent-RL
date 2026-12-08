@@ -120,20 +120,28 @@ class HFPolicy:
         return res
 
     def _generate_safe(self, ids, att, kw):
-        """显存不够时把这一批对半拆开重试（并把以后的 gen_batch 也减半），而不是让显存溢出到共享内存。"""
+        """显存不够时把这一批对半拆开重试（并把以后的 gen_batch 也减半），而不是让显存溢出到共享内存。
+
+        重试必须放在 except 块外面：except 块里异常的 traceback 还引用着失败那次前向的中间张量，
+        在里面 empty_cache 收不回显存，重试会一路拆到 1 条仍然 OOM（R1 第 100 步验证时就是这样退出的）。
+        """
+        import gc
+
         torch = self.torch
         try:
             with torch.no_grad():
                 return self.model.generate(input_ids=ids.cuda(), attention_mask=att.cuda(), use_cache=True, **kw).cpu()
         except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
-            if len(ids) == 1:
-                raise
-            h = len(ids) // 2
-            self.gen_batch = max(1, min(self.gen_batch, h))
-            self.oom_splits = getattr(self, "oom_splits", 0) + 1
-            print(f"[hf_policy] 生成显存不够：这一批 {len(ids)} 条拆成两半，gen_batch → {self.gen_batch}", flush=True)
-            a, b = self._generate_safe(ids[:h], att[:h], kw), self._generate_safe(ids[h:], att[h:], kw)
-            L = max(a.shape[1], b.shape[1])
-            pad = lambda x: torch.nn.functional.pad(x, (0, L - x.shape[1]), value=self.pad)  # noqa: E731
-            return torch.cat([pad(a), pad(b)])
+            pass
+        gc.collect()
+        torch.cuda.empty_cache()
+        if len(ids) == 1:
+            raise torch.cuda.OutOfMemoryError("单条生成也放不下（显存上限内）")
+        h = len(ids) // 2
+        self.gen_batch = max(1, min(self.gen_batch, h))
+        self.oom_splits = getattr(self, "oom_splits", 0) + 1
+        print(f"[hf_policy] 生成显存不够：这一批 {len(ids)} 条拆成两半，gen_batch → {self.gen_batch}", flush=True)
+        a, b = self._generate_safe(ids[:h], att[:h], kw), self._generate_safe(ids[h:], att[h:], kw)
+        L = max(a.shape[1], b.shape[1])
+        pad = lambda x: torch.nn.functional.pad(x, (0, L - x.shape[1]), value=self.pad)  # noqa: E731
+        return torch.cat([pad(a), pad(b)])
