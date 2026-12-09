@@ -38,6 +38,7 @@ def align(base: list[dict], new: list[dict]) -> tuple[list[dict], list[dict]]:
 def paired(name: str, a: list[float], b: list[float]) -> dict:
     r = paired_bootstrap(a, b, seed=20262703)
     r["sign_p"] = sign_test(r["wins"], r["losses"])
+    r["sign_p_neg"] = sign_test(r["losses"], r["wins"])
     r["metric"] = name
     return {k: round(v, 4) if isinstance(v, float) else v for k, v in r.items()}
 
@@ -83,7 +84,7 @@ def attach_semantic(recs: list[dict], judged: str) -> None:
 def cmd_compare(a) -> None:
     base, new = align(list(read_jsonl(a.base)), list(read_jsonl(a.new)))
     em = paired("em", [float(r["em"]) for r in base], [float(r["em"]) for r in new])
-    res = {
+    res: dict = {
         "base": a.base,
         "new": a.new,
         "n": len(base),
@@ -103,8 +104,23 @@ def cmd_compare(a) -> None:
         attach_semantic(new, a.new_judged)
         res["semantic"] = paired("semantic", [float(r["semantic"]) for r in base], [float(r["semantic"]) for r in new])
         res["semantic_by_source"] = by_source(base, new, "semantic")
+    if a.primary not in res:
+        raise SystemExit(f"主指标 {a.primary} 需要 --base-judged 与 --new-judged")
+    res["primary"] = a.primary
+    res["verdict"] = verdict(res[a.primary])
     write_json(a.out, res)
-    print(json.dumps({k: res[k] for k in ("n", "em", "rule_S")}, ensure_ascii=False, indent=1))
+    print(
+        json.dumps({k: res[k] for k in ("n", "primary", a.primary, "verdict", "rule_S")}, ensure_ascii=False, indent=1)
+    )
+
+
+def verdict(r: dict) -> str:
+    """双向判定（R2 规则 Q）：new 更好 / base 更好 / 没有显著差别。三个条件同时满足才算显著。"""
+    if r["diff"] > 0 and r["ci_low"] > 0 and r["sign_p"] < 0.05:
+        return "new_better"
+    if r["diff"] < 0 and r["ci_high"] < 0 and r["sign_p_neg"] < 0.05:
+        return "base_better"
+    return "no_significant_difference"
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -119,6 +135,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--new", required=True)
     s.add_argument("--base-judged", default=None)
     s.add_argument("--new-judged", default=None)
+    s.add_argument("--primary", choices=("em", "semantic"), default="em")
     s.add_argument("--out", required=True)
     s.set_defaults(fn=cmd_compare)
     a = p.parse_args(argv)

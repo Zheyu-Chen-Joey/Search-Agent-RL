@@ -186,26 +186,39 @@ class HFJudge:
                 bnb_4bit_use_double_quant=True,
             )
         self.model = AutoModelForCausalLM.from_pretrained(model, **kw).eval()
-        ids = [self.tok.encode(t, add_special_tokens=False) for t in ("1", "0")]
-        if any(len(x) != 1 for x in ids):
-            raise RuntimeError(f"'1' / '0' 不是单个 token：{ids}")
-        self.id1, self.id0 = ids[0][0], ids[1][0]
+        self.id1, self.id0 = one_zero_ids(self.tok)
 
     def p1(self, items: list[dict]) -> list[float]:
-        from common.generate import chat_prompts
+        return p1_scores(self.model, self.tok, items, self.version, self.batch_size)
 
-        torch = self.torch
-        texts = chat_prompts(
-            self.tok, [judge_messages(it["question"], it["answer"], it["prediction"], self.version) for it in items]
-        )
-        out: list[float] = []
-        for i in range(0, len(texts), self.batch_size):
-            enc = self.tok(texts[i : i + self.batch_size], return_tensors="pt", padding=True).to(self.model.device)
-            with torch.no_grad():
-                logits = self.model(**enc).logits[:, -1, :].float()
-            two = torch.stack([logits[:, self.id1], logits[:, self.id0]], dim=1)
-            out += torch.softmax(two, dim=1)[:, 0].tolist()
-        return out
+
+def one_zero_ids(tok) -> tuple[int, int]:
+    ids = [tok.encode(t, add_special_tokens=False) for t in ("1", "0")]
+    if any(len(x) != 1 for x in ids):
+        raise RuntimeError(f"'1' / '0' 不是单个 token：{ids}")
+    return ids[0][0], ids[1][0]
+
+
+def p1_scores(model, tok, items: list[dict], version: str = PROMPT_VERSION, batch_size: int = 8) -> list[float]:
+    """一次前向，下一个 token 为 "1" 相对 "0" 的概率。HFJudge 与训练时的语义奖励（R2）共用这一个函数。
+
+    tok 需要左填充；model 由调用方决定（R2 训练时是关掉 LoRA 的策略模型 = 底座）。
+    """
+    import torch
+
+    from common.generate import chat_prompts
+
+    id1, id0 = one_zero_ids(tok)
+    texts = chat_prompts(tok, [judge_messages(it["question"], it["answer"], it["prediction"], version) for it in items])
+    dev = next(model.parameters()).device
+    out: list[float] = []
+    for i in range(0, len(texts), batch_size):
+        enc = tok(texts[i : i + batch_size], return_tensors="pt", padding=True).to(dev)
+        with torch.no_grad():
+            logits = model(**enc, logits_to_keep=1).logits[:, -1, :].float()
+        two = torch.stack([logits[:, id1], logits[:, id0]], dim=1)
+        out += torch.softmax(two, dim=1)[:, 0].tolist()
+    return out
 
 
 # --------------------------------------------------------------------------- 一致率

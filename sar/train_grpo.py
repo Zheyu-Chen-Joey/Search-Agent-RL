@@ -98,30 +98,82 @@ def em_rewards(trajs) -> list[float]:
     return [float(exact_match(t.answer, t.golds)) for t in trajs]
 
 
-REWARDS = {"em": em_rewards}
+def judge_items(trajs) -> list[dict]:
+    return [{"question": t.question, "answer": t.golds, "prediction": t.answer or ""} for t in trajs]
+
+
+class SemanticJudge:
+    """R2 的奖励：8B 底座当评判（R0 规则 J 验证过的 j2m）。
+
+    底座 = 关掉 LoRA 的策略模型本身，不另外加载；放弃或空答案 → 0，EM 对 → 1，其余看 p1 ≥ 0.5。
+    分数按（评判标签、问题、标准答案、预测）缓存在 sqlite，与 `python -m sar.judge score` 共用同一个缓存和标签。
+    """
+
+    def __init__(self, model, tok, tag: str, cache_path: str | None):
+        from .judge import JudgeCache, cached
+
+        self.model, self.tok, self.tag = model, tok, tag
+        cache = JudgeCache(cache_path) if cache_path else None
+        self.p1 = cached(self._p1, cache, tag)
+        self.last = {"judge_calls": 0, "judge_pos": 0}
+
+    def _p1(self, items: list[dict]) -> list[float]:
+        from .judge import p1_scores
+
+        was_training = self.model.training
+        self.model.eval()
+        with self.model.disable_adapter():
+            out = p1_scores(self.model, self.tok, items, "j2m", 8)
+        if was_training:
+            self.model.train()
+        return out
+
+    def verdicts(self, items: list[dict]) -> list[dict]:
+        from .judge import semantic_verdicts
+
+        v = semantic_verdicts(items, self.p1)
+        self.last = {
+            "judge_calls": sum(x["how"] == "judge" for x in v),
+            "judge_pos": sum(x["how"] == "judge" and x["semantic"] == 1 for x in v),
+        }
+        return v
+
+    def rewards(self, trajs) -> list[float]:
+        return [float(x["semantic"]) for x in self.verdicts(judge_items(trajs))]
+
+
+REWARDS = ("em", "semantic")
 
 
 # --------------------------------------------------------------------------- 选 checkpoint
-def select_step(rows: list[dict]) -> dict:
-    """验证集 EM 最高的训练后 checkpoint（不含第 0 步）；并列取更早的一步。"""
+def select_step(rows: list[dict], metric: str = "em") -> dict:
+    """验证集上 metric（R1：EM；R2：8B 语义）最高的训练后 checkpoint（不含第 0 步）；并列取更早的一步。"""
     cand = [r for r in rows if r["step"] > 0]
     if not cand:
         raise SystemExit("还没有训练后的验证结果")
-    return max(cand, key=lambda r: (r["em"], -r["step"]))
+    if any(metric not in r for r in cand):
+        raise SystemExit(f"验证结果里没有 {metric}")
+    return max(cand, key=lambda r: (r[metric], -r["step"]))
 
 
 def cmd_select(a) -> None:
     run = Path(a.run)
     rows = list(read_jsonl(run / "val_summary.jsonl"))
-    best = select_step(rows)
+    best = select_step(rows, a.metric)
     base = next((r for r in rows if r["step"] == 0), None)
     res = {
         "step": best["step"],
         "adapter": best["adapter"],
+        "metric": a.metric,
         "val_em": best["em"],
         "val_em_step0": base["em"] if base else None,
-        "rule": "验证集 EM 最高的训练后 checkpoint；并列取更早的一步",
-        "curve": [{"step": r["step"], "em": r["em"], "mean_search": r["mean_search"]} for r in rows],
+        "val_metric": best[a.metric],
+        "val_metric_step0": base.get(a.metric) if base else None,
+        "rule": f"验证集 {a.metric} 最高的训练后 checkpoint；并列取更早的一步",
+        "curve": [
+            {"step": r["step"], "em": r["em"], "semantic": r.get("semantic"), "mean_search": r["mean_search"]}
+            for r in rows
+        ],
     }
     write_json(run / "selected.json", res)
     print(json.dumps(res, ensure_ascii=False, indent=1))
@@ -149,7 +201,13 @@ class Trainer:
         self.params = [p for p in self.model.parameters() if p.requires_grad]
         self.opt = torch.optim.AdamW(self.params, lr=a.lr, weight_decay=0.0)
         self.ret = HTTPRetriever(a.retriever, cache=a.cache)
-        self.reward = REWARDS[a.reward]
+        self.judge = None
+        if a.reward == "semantic":
+            tag = f"{m['model']}@{(m['revision'] or 'main')[:7]}|j2m"
+            self.judge = SemanticJudge(self.model, self.pol.tok, tag, a.judge_cache)
+            self.reward = self.judge.rewards
+        else:
+            self.reward = em_rewards
         self.ckpt, self.run = Path(a.ckpt), Path(a.run)
         self.ckpt.mkdir(parents=True, exist_ok=True)
         (self.run / "val").mkdir(parents=True, exist_ok=True)
@@ -203,14 +261,23 @@ class Trainer:
                 rec = t.record(self.pol.decode)
                 rec.update(score(rec))
                 recs.append(rec)
+        if self.judge is not None:
+            v = self.judge.verdicts(
+                [{"question": r["question"], "answer": r["golds"], "prediction": r.get("answer") or ""} for r in recs]
+            )
+            for r, x in zip(recs, v, strict=True):
+                r["semantic8"] = x["semantic"]
         write_jsonl(self.run / "val" / f"step_{step}.jsonl", recs)
         s = summarize(recs)
         row = {"step": step, "adapter": adapter, **{k: s[k] for k in ("n", "em", "f1", "answered_rate", "mean_search")}}
+        if self.judge is not None:
+            row["semantic"] = round(sum(r["semantic8"] for r in recs) / len(recs), 4)
         row.update(status=s["status"], search_hist=s["search_hist"], em_by_source=s["em_by_source"])
         row["seconds"] = round(time.time() - t0, 1)
         with (self.run / "val_summary.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        print(f"[val] step {step}: EM {s['em']:.4f}  作答率 {s['answered_rate']:.3f}  搜索 {s['mean_search']:.2f}")
+        sem = f"  语义 {row['semantic']:.4f}" if "semantic" in row else ""
+        print(f"[val] step {step}: EM {s['em']:.4f}{sem}  作答率 {s['answered_rate']:.3f}  搜索 {s['mean_search']:.2f}")
 
     def _has_val(self) -> bool:
         return (self.run / "val_summary.jsonl").exists()
@@ -232,6 +299,7 @@ class Trainer:
         )
         t_roll = time.time() - t0
         rewards = self.reward(trajs)
+        ems = em_rewards(trajs)
         adv, keep = group_advantages(rewards, a.group)
         idx = [i for i, k in enumerate(keep) if k]
         model.train()
@@ -275,6 +343,8 @@ class Trainer:
         return {
             "step": step + 1,
             "reward": round(sum(rewards) / n, 4),
+            "em": round(sum(ems) / n, 4),
+            **(self.judge.last if self.judge is not None else {}),
             "reward_by_source": {
                 src: round(sum(r for r, t in zip(rewards, trajs, strict=True) if t.qid.startswith(src)) / (n / 2), 4)
                 for src in SOURCES
@@ -357,7 +427,8 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--ckpt", required=True)
     s.add_argument("--run", required=True)
     s.add_argument("--config", choices=sorted(MODELS), default="8b-nf4")
-    s.add_argument("--reward", choices=sorted(REWARDS), default="em")
+    s.add_argument("--reward", choices=REWARDS, default="em")
+    s.add_argument("--judge-cache", default="runs/judge_cache.sqlite")
     s.add_argument("--steps", type=int, default=500)
     s.add_argument("--group", type=int, default=5)
     s.add_argument("--lr", type=float, default=1e-5)
@@ -377,6 +448,7 @@ def main(argv: list[str] | None = None) -> None:
     s.set_defaults(fn=cmd_train)
     s = sub.add_parser("select")
     s.add_argument("--run", required=True)
+    s.add_argument("--metric", choices=("em", "semantic"), default="em")
     s.set_defaults(fn=cmd_select)
     a = p.parse_args(argv)
     a.fn(a)

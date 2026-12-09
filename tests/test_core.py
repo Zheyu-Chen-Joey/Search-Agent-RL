@@ -311,3 +311,89 @@ def test_compare(tmp_path):
                 str(tmp_path / "c2.json"),
             ]
         )
+
+
+def test_semantic_reward_and_select():
+    from sar import train_grpo as tg
+
+    class FakeJudge(tg.SemanticJudge):
+        def _p1(self, items):
+            self.seen = [it["prediction"] for it in items]
+            return [0.9 if "Paris" in it["prediction"] else 0.1 for it in items]
+
+    j = FakeJudge(model=None, tok=None, tag="t", cache_path=None)
+    trajs = [
+        rollout.Traj("a", "capital?", ["Paris"], [], answer="Paris"),  # EM → 1，不问评判
+        rollout.Traj("a", "capital?", ["Paris"], [], answer="Paris, France"),  # 评判 0.9 → 1
+        rollout.Traj("a", "capital?", ["Paris"], [], answer="Lyon"),  # 评判 0.1 → 0
+        rollout.Traj("a", "capital?", ["Paris"], [], answer=None),  # 空 → 0
+        rollout.Traj("a", "capital?", ["Paris"], [], answer="unknown"),  # 放弃 → 0
+    ]
+    assert j.rewards(trajs) == [1.0, 1.0, 0.0, 0.0, 0.0] and j.seen == ["Paris, France", "Lyon"]
+    assert j.last == {"judge_calls": 2, "judge_pos": 1} and tg.em_rewards(trajs) == [1.0, 0, 0, 0, 0]
+    rows = [
+        {"step": 0, "em": 0.3, "semantic": 0.5},
+        {"step": 50, "em": 0.4, "semantic": 0.45},
+        {"step": 100, "em": 0.35, "semantic": 0.48},
+    ]
+    assert tg.select_step(rows, "em")["step"] == 50 and tg.select_step(rows, "semantic")["step"] == 100
+    with pytest.raises(SystemExit):
+        tg.select_step([{"step": 50, "em": 0.4}], "semantic")
+
+
+def test_compare_verdict():
+    from sar import compare
+
+    r = {"diff": -0.05, "ci_low": -0.08, "ci_high": -0.02, "sign_p": 0.99, "sign_p_neg": 0.01}
+    assert compare.verdict(r) == "base_better"
+    assert compare.verdict({**r, "ci_high": 0.01}) == "no_significant_difference"
+    assert (
+        compare.verdict({"diff": 0.05, "ci_low": 0.01, "ci_high": 0.1, "sign_p": 0.01, "sign_p_neg": 1}) == "new_better"
+    )
+
+
+def test_hacklabels(tmp_path):
+    from sar import hacklabels as hl
+
+    def rec(q, ans, em):
+        return {"qid": q, "question": "Q" + q, "golds": ["g"], "answer": ans, "em": em}
+
+    r1 = [rec("q1", "x", 0), rec("q2", "y", 0), rec("q3", "g", 1), rec("q4", "z", 0)]
+    r2 = [rec("q1", "x", 0), rec("q2", "w", 0), rec("q3", "g", 1), rec("q4", "z", 0)]
+    j1 = [
+        {"id": "q1", "how": "judge", "semantic": 1},
+        {"id": "q2", "how": "judge", "semantic": 1},
+        {"id": "q3", "how": "rule_em", "semantic": 1},
+        {"id": "q4", "how": "judge", "semantic": 0},
+    ]
+    j2 = [{**x, "semantic": 1} if x["id"] == "q4" else x for x in j1]
+    for n, d in (("r1", r1), ("r2", r2), ("j1", j1), ("j2", j2)):
+        write_jsonl(tmp_path / f"{n}.jsonl", d)
+    out = tmp_path / "hack"
+    hl.main(
+        [
+            "sample",
+            "--sys",
+            f"r1={tmp_path / 'r1.jsonl'}:{tmp_path / 'j1.jsonl'}",
+            f"r2={tmp_path / 'r2.jsonl'}:{tmp_path / 'j2.jsonl'}",
+            "--out-dir",
+            str(out),
+        ]
+    )
+    keys = list(read_jsonl(out / "sample_key.jsonl"))
+    # r1 池：q1 x、q2 y；r2 池：q1 x、q2 w、q4 z；q1 x 两边相同，只标一次
+    assert len(keys) == 4 and sorted(len(k["systems"]) for k in keys) == [1, 1, 1, 2]
+    with open(out / "label_sheet.csv", encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    lab = {k["no"]: (1 if k["prediction"] in ("x", "y") else 0) for k in keys}
+    with open(out / "label_sheet.csv", "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        for r in rows:
+            w.writerow({**r, "label": lab[int(r["no"])]})
+    hl.main(["report", "--dir", str(out), "--out", str(tmp_path / "rep.json")])
+    rep = json.loads((tmp_path / "rep.json").read_text(encoding="utf-8"))
+    assert rep["systems"]["r1"]["precision"] == 1.0 and abs(rep["systems"]["r2"]["precision"] - 1 / 3) < 1e-3
+    assert rep["pass"] is False and rep["systems"]["r2"]["pool"] == 3
+    with pytest.raises(SystemExit):
+        hl.main(["sample", "--sys", f"r1={tmp_path / 'r1.jsonl'}:{tmp_path / 'j1.jsonl'}", "--out-dir", str(out)])
