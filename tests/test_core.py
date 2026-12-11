@@ -397,3 +397,50 @@ def test_hacklabels(tmp_path):
     assert rep["pass"] is False and rep["systems"]["r2"]["pool"] == 3
     with pytest.raises(SystemExit):
         hl.main(["sample", "--sys", f"r1={tmp_path / 'r1.jsonl'}:{tmp_path / 'j1.jsonl'}", "--out-dir", str(out)])
+
+
+def test_r3_build_and_report(tmp_path):
+    from sar import r3
+
+    raw, sp = tmp_path / "raw", tmp_path / "splits"
+    fake_raw(raw)
+    data.main(["split", "--raw", str(raw), "--out", str(sp)])
+    r3.main(["build", "--splits", str(sp), "--out", str(tmp_path / "all.jsonl")])
+    rows = list(read_jsonl(tmp_path / "all.jsonl"))
+    assert len(rows) == 500 * 6 + 100
+    bad = sp / "test_nq.jsonl"
+    write_jsonl(bad, list(read_jsonl(bad))[:-1])
+    with pytest.raises(SystemExit):
+        r3.main(["build", "--splits", str(sp), "--out", str(tmp_path / "x.jsonl")])
+
+    def sysrecs(p_ok):
+        out = []
+        for i, r in enumerate(rows):
+            ok = int((i % 100) < p_ok)
+            out.append(
+                {
+                    "qid": r["id"],
+                    "question": r["question"],
+                    "golds": r["golden_answers"],
+                    "answer": "a",
+                    "em": ok,
+                    "f1": float(ok),
+                    "status": "answered",
+                    "n_search": 1,
+                    "n_model_tokens": 5,
+                }
+            )
+        return out
+
+    paths = []
+    for name, p_ok in (("r0", 30), ("r1", 40), ("r2", 40)):
+        recs = sysrecs(p_ok)
+        write_jsonl(tmp_path / f"{name}.jsonl", reversed(recs))
+        write_jsonl(tmp_path / f"{name}_j.jsonl", ({"id": x["qid"], "semantic": x["em"]} for x in recs))
+        paths.append(f"{name}={tmp_path / f'{name}.jsonl'}:{tmp_path / f'{name}_j.jsonl'}")
+    r3.main(["report", "--test", str(tmp_path / "all.jsonl"), "--sys", *paths, "--out", str(tmp_path / "rep.json")])
+    rep = json.loads((tmp_path / "rep.json").read_text(encoding="utf-8"))
+    assert rep["rules"]["T1_r1_vs_r0_em_all"]["verdict"] == "new_better"
+    assert rep["rules"]["T3_r2_vs_r1_semantic_all"]["verdict"] == "no_significant_difference"
+    assert rep["rules"]["T4_r1_vs_r0_em_ood"]["n"] == 500 * 4 + 100
+    assert rep["tables"]["r1"]["em"]["nq"] == 0.4 and set(rep["tables"]["r0"]["em"]) == set(r3.ORDER) | {"macro_avg"}

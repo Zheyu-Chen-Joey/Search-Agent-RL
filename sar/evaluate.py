@@ -68,6 +68,11 @@ def cmd_run(a) -> None:
             raise SystemExit(f"{out} 已存在：接着跑加 --resume")
         done = {r["qid"] for r in read_jsonl(out)}
     todo = [r for r in rows if r["id"] not in done]
+    if a.mem_cap_gb:
+        import torch
+
+        total = torch.cuda.get_device_properties(0).total_memory / 2**30
+        torch.cuda.set_per_process_memory_fraction(min(a.mem_cap_gb, total - 0.5) / total)
     pol = HFPolicy(a.model, a.revision, a.load_4bit, adapter=a.adapter, gen_batch=a.gen_batch, seed=a.seed)
     ret = HTTPRetriever(a.retriever, cache=a.cache)
     meta = {
@@ -137,6 +142,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--retriever", default="http://127.0.0.1:8765")
     s.add_argument("--cache", default="runs/retrieval_cache.sqlite")
     s.add_argument("--resume", action="store_true")
+    s.add_argument("--mem-cap-gb", type=float, default=15.0, help="显存上限；超出时生成自动拆批，0 = 不限")
     s.add_argument("--out", required=True)
     s.set_defaults(fn=cmd_run)
     s = sub.add_parser("summarize")

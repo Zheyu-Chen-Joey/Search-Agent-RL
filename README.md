@@ -11,7 +11,7 @@
 | R0 | 检索服务、数据划分、4B / 8B 实测选型、不训练的基线、语义评判在 NQ 上补验 | ✅ 选 8B NF4；基线 dev EM 0.322；两个评判都通过（[结果](docs/R0_结果.md)） |
 | R1 | GRPO，奖励 = EM | ✅ dev EM 0.322 → 0.388（区间 [+3.4, +9.8]），HotpotQA +10.0，语义正确率 +6.0；不搜就答 121 → 18 题（[结果](docs/R1_结果.md)） |
 | R2 | GRPO，奖励 = 语义评判（其余与 R1 相同）；人工盲检有没有钻评判的空子 | ✅ 14B 语义 0.546（R1 0.518，差 +2.8 不显著；对基线 +8.8 显著）；盲检精确率 0.75（R1 0.80）（[结果](docs/R2_结果.md)） |
-| R3 | 7 个公开测试集，只评测一次 | — |
+| R3 | 7 个公开测试集，只评测一次 | 进行中（[运行说明](docs/R3_运行说明.md)） |
 
 ```mermaid
 flowchart LR
@@ -39,6 +39,7 @@ sar/
   train_grpo.py        多轮 GRPO 训练：固定训练顺序、续跑、验证集选 checkpoint
   compare.py           两份轨迹的配对比较（bootstrap + 符号检验）
   hacklabels.py        R2：奖励是否被钻空子的盲标抽样与报告
+  r3.py                R3：测试集哈希核对、合并与最终报告
   judge.py、labels.py  语义评判与人工盲标（来自 Multihop-Agent-RL，W24 验证过）
 common/                从 Multihop-Agent-RL 复制：GRPO 核心、配对 bootstrap、读写
 scripts/run_r*.sh     每一轮的流水线
